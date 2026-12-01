@@ -18,11 +18,23 @@
  */
 package org.apache.iceberg.vortex;
 
+import dev.vortex.api.DataSource;
+import dev.vortex.api.FileDecryption;
+import dev.vortex.api.Session;
+import dev.vortex.api.VortexColumnStatistics;
 import dev.vortex.io.NativeReadable;
 import dev.vortex.jni.NativeFiles;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
+import org.apache.iceberg.Metrics;
+import org.apache.iceberg.MetricsConfig;
+import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.mapping.NameMapping;
+import org.apache.iceberg.mapping.NameMappingParser;
+import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 
 /** Public accessors for the file-level metadata a Vortex file carries. */
 public class VortexFiles {
@@ -40,8 +52,64 @@ public class VortexFiles {
    * @throws IOException if the file cannot be read
    */
   public static Map<String, byte[]> metadata(InputFile inputFile) throws IOException {
-    try (NativeReadable readable = VortexIO.readable(inputFile)) {
-      return NativeFiles.readMetadata(VortexSessions.shared(), readable);
+    try (NativeReadable readable = VortexIO.readable(VortexEncryption.rawInputFile(inputFile))) {
+      return NativeFiles.readMetadata(
+          VortexSessions.shared(), readable, VortexEncryption.fileDecryption(inputFile));
+    }
+  }
+
+  /**
+   * Reads Iceberg {@link Metrics} from a Vortex file's footer statistics.
+   *
+   * @param inputFile the Vortex file to read
+   * @param metricsConfig metrics configuration controlling per-column modes
+   * @return the file's {@link Metrics}
+   */
+  public static Metrics fileMetrics(InputFile inputFile, MetricsConfig metricsConfig) {
+    return fileMetrics(inputFile, metricsConfig, null);
+  }
+
+  /**
+   * Reads Iceberg {@link Metrics} from a Vortex file's footer statistics and name mapping.
+   *
+   * @param inputFile the Vortex file to read
+   * @param metricsConfig metrics configuration controlling per-column modes
+   * @param fallbackMapping name mapping used when the file carries no embedded mapping, or null
+   * @return the file's {@link Metrics}
+   */
+  public static Metrics fileMetrics(
+      InputFile inputFile, MetricsConfig metricsConfig, NameMapping fallbackMapping) {
+    Preconditions.checkNotNull(inputFile, "Invalid input file: null");
+    Preconditions.checkNotNull(metricsConfig, "Invalid metrics config: null");
+    Session session = VortexSessions.shared();
+    FileDecryption decryption = VortexEncryption.fileDecryption(inputFile);
+    try (NativeReadable readable = VortexIO.readable(VortexEncryption.rawInputFile(inputFile))) {
+      byte[] mappingJson =
+          NativeFiles.readMetadata(session, readable, decryption)
+              .get(VortexSchemas.NAME_MAPPING_KEY);
+      NameMapping mapping =
+          mappingJson != null
+              ? NameMappingParser.fromJson(new String(mappingJson, StandardCharsets.UTF_8))
+              : fallbackMapping;
+      List<VortexColumnStatistics> statistics =
+          NativeFiles.readStatistics(session, readable, decryption);
+      try (DataSource dataSource = DataSource.open(session, readable, decryption)) {
+        Preconditions.checkState(
+            dataSource.rowCount() instanceof DataSource.RowCount.Exact,
+            "Expected exact row count for Vortex file %s, got: %s",
+            inputFile.location(),
+            dataSource.rowCount());
+        long rowCount = ((DataSource.RowCount.Exact) dataSource.rowCount()).value();
+        return VortexMetrics.fromFileStatistics(
+            rowCount,
+            VortexSchemas.toArrowSchema(
+                dataSource.arrowSchema(VortexArrowBridge.vortexAllocator())),
+            mapping,
+            metricsConfig,
+            statistics);
+      }
+    } catch (IOException e) {
+      throw new RuntimeIOException(e, "Failed to read footer of file: %s", inputFile.location());
     }
   }
 }

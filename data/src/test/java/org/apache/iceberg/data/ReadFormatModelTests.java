@@ -288,9 +288,7 @@ public abstract class ReadFormatModelTests<T> {
             FEATURE_WRITER_PROPERTIES,
             // Vortex stores geometry and geography as plain WKB binary and reports no bounding
             // box for them.
-            FEATURE_GEOSPATIAL_BOUNDS,
-            FEATURE_AES_STREAM_ENCRYPTION,
-            FEATURE_NATIVE_ENCRYPTION
+            FEATURE_GEOSPATIAL_BOUNDS
           });
 
   private static final FileFormat[] FILE_FORMATS = FileFormatTestSupport.formats();
