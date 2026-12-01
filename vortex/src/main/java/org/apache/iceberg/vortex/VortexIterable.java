@@ -21,6 +21,7 @@ package org.apache.iceberg.vortex;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import dev.vortex.api.DataSource;
+import dev.vortex.api.FileDecryption;
 import dev.vortex.api.ImmutableScanOptions;
 import dev.vortex.api.Partition;
 import dev.vortex.api.Scan;
@@ -74,6 +75,7 @@ public class VortexIterable<T> extends CloseableGroup implements CloseableIterab
           .build();
 
   private final InputFile inputFile;
+  private final FileDecryption fileDecryption;
   private final Optional<Expression> filterPredicate;
   private final List<VortexLikeFilters.Like> likeFilters;
   private final long[] splitByteRange;
@@ -109,7 +111,8 @@ public class VortexIterable<T> extends CloseableGroup implements CloseableIterab
       NameMapping nameMapping,
       boolean caseSensitive,
       int workerThreads) {
-    this.inputFile = inputFile;
+    this.inputFile = VortexEncryption.rawInputFile(inputFile);
+    this.fileDecryption = VortexEncryption.fileDecryption(inputFile);
     this.expectedSchema = expectedSchema;
     this.projection = projection;
     this.filterPredicate = filterPredicate;
@@ -156,83 +159,88 @@ public class VortexIterable<T> extends CloseableGroup implements CloseableIterab
     // its tail, which usually holds the mapping too; a later open finds the footer in the session
     // cache and must read the mapping separately.
     NameMapping fileMapping = fileNameMapping(session, readable);
-    DataSource dataSource = DataSource.open(session, readable);
-
+    Scan scan;
+    org.apache.arrow.vector.types.pojo.Schema readerArrowSchema;
     dev.vortex.relocated.org.apache.arrow.memory.BufferAllocator vortexAllocator =
         VortexArrowBridge.vortexAllocator();
     BufferAllocator allocator = VortexArrowBridge.arrowAllocator();
-    dev.vortex.relocated.org.apache.arrow.vector.types.pojo.Schema vortexArrowSchema =
-        dataSource.arrowSchema(vortexAllocator);
-    org.apache.arrow.vector.types.pojo.Schema fileArrowSchema =
-        VortexSchemas.toArrowSchema(vortexArrowSchema);
+    try (DataSource dataSource = DataSource.open(session, readable, fileDecryption)) {
+      dev.vortex.relocated.org.apache.arrow.vector.types.pojo.Schema vortexArrowSchema =
+          dataSource.arrowSchema(vortexAllocator);
+      org.apache.arrow.vector.types.pojo.Schema fileArrowSchema =
+          VortexSchemas.toArrowSchema(vortexArrowSchema);
 
-    // A file whose writer stored a name mapping in Vortex file metadata carries field ids: tag the
-    // Arrow fields with them so readers bind columns by id. A file that stores none falls back to
-    // the table's name mapping; without either, binding falls back to by name.
-    NameMapping mapping = fileMapping != null ? fileMapping : nameMapping;
-    if (mapping != null) {
-      fileArrowSchema = VortexSchemas.withFieldIds(fileArrowSchema, mapping);
-    }
-
-    Optional<dev.vortex.api.Expression> scanFilter =
-        scanFilter(VortexSchemas.convert(vortexArrowSchema), fileArrowSchema);
-
-    // Vortex resolves projected columns by name and errors on any name not in the file. Each
-    // expected column is bound to the file column with the same Iceberg id (so a column renamed
-    // since write time is projected under its physical name) and is dropped when the file has no
-    // such column, e.g. a field added after the file was written: the reader then fills it with a
-    // default, a constant, or null instead of crashing the scan.
-    Set<String> fileColumns =
-        fileArrowSchema.getFields().stream()
-            .map(Field::getName)
-            .collect(Collectors.toUnmodifiableSet());
-
-    ImmutableList.Builder<String> fieldNames = ImmutableList.builder();
-    ImmutableList.Builder<dev.vortex.api.Expression> expressions = ImmutableList.builder();
-    addColumnProjections(fileArrowSchema, fieldNames, expressions);
-
-    long[] rowRange = null;
-    if (splitByteRange != null) {
-      rowRange =
-          toRowRange(
-              splitByteRange,
-              readable.length(),
-              dataSource,
-              NativeFiles.splits(
-                  session, readable, splitColumns(fieldNames.build(), fileArrowSchema)));
-      if (rowRange[0] >= rowRange[1]) {
-        // The byte range maps to zero rows: skip the scan entirely.
-        try {
-          readable.close();
-        } catch (IOException e) {
-          throw new org.apache.iceberg.exceptions.RuntimeIOException(
-              e, "Failed to close input source for %s", inputFile.location());
-        }
-        return CloseableIterator.empty();
+      // A file whose writer stored a name mapping in Vortex file metadata carries field ids: tag
+      // the Arrow fields with them so readers bind columns by id. A file that stores none falls
+      // back to the table's name mapping; without either, binding falls back to by name.
+      NameMapping mapping = fileMapping != null ? fileMapping : nameMapping;
+      if (mapping != null) {
+        fileArrowSchema = VortexSchemas.withFieldIds(fileArrowSchema, mapping);
       }
+
+      Optional<dev.vortex.api.Expression> scanFilter =
+          scanFilter(VortexSchemas.convert(vortexArrowSchema), fileArrowSchema);
+
+      // Vortex resolves projected columns by name and errors on any name not in the file. Each
+      // expected column is bound to the file column with the same Iceberg id (so a column renamed
+      // since write time is projected under its physical name) and is dropped when the file has no
+      // such column, e.g. a field added after the file was written: the reader then fills it with
+      // a default, a constant, or null instead of crashing the scan.
+      Set<String> fileColumns =
+          fileArrowSchema.getFields().stream()
+              .map(Field::getName)
+              .collect(Collectors.toUnmodifiableSet());
+
+      ImmutableList.Builder<String> fieldNames = ImmutableList.builder();
+      ImmutableList.Builder<dev.vortex.api.Expression> expressions = ImmutableList.builder();
+      addColumnProjections(fileArrowSchema, fieldNames, expressions);
+
+      long[] rowRange = null;
+      if (splitByteRange != null) {
+        rowRange =
+            toRowRange(
+                splitByteRange,
+                readable.length(),
+                dataSource,
+                NativeFiles.splits(
+                    session,
+                    readable,
+                    splitColumns(fieldNames.build(), fileArrowSchema),
+                    fileDecryption));
+        if (rowRange[0] >= rowRange[1]) {
+          // The byte range maps to zero rows: skip the scan entirely.
+          try {
+            readable.close();
+          } catch (IOException e) {
+            throw new org.apache.iceberg.exceptions.RuntimeIOException(
+                e, "Failed to close input source for %s", inputFile.location());
+          }
+          return CloseableIterator.empty();
+        }
+      }
+
+      // Row position is not a stored column. When requested, materialize it from Vortex's
+      // `row_idx` scan expression packed under the _pos metadata-column name, and append a
+      // matching _pos field to the schema handed to the reader. Both bind by name, so _pos
+      // resolves regardless of where it lands in the projected column order.
+      readerArrowSchema = fileArrowSchema;
+      if (includeRowPosition) {
+        fieldNames.add(MetadataColumns.ROW_POSITION.name());
+        expressions.add(dev.vortex.api.Expression.rowIdx());
+        readerArrowSchema = appendRowPosition(fileArrowSchema);
+      }
+
+      addRowLineageProjections(fileColumns, fieldNames, expressions);
+
+      dev.vortex.api.Expression scanProjection =
+          dev.vortex.api.Expression.pack(
+              fieldNames.build().toArray(String[]::new),
+              expressions.build().toArray(dev.vortex.api.Expression[]::new),
+              false);
+
+      scan = dataSource.scan(scanOptions(scanProjection, scanFilter, rowRange));
+      Preconditions.checkNotNull(scan, "scan");
     }
-
-    // Row position is not a stored column. When requested, materialize it from Vortex's `row_idx`
-    // scan expression packed under the _pos metadata-column name, and append a matching _pos field
-    // to the schema handed to the reader. Both bind by name, so _pos resolves regardless of where
-    // it lands in the projected column order.
-    org.apache.arrow.vector.types.pojo.Schema readerArrowSchema = fileArrowSchema;
-    if (includeRowPosition) {
-      fieldNames.add(MetadataColumns.ROW_POSITION.name());
-      expressions.add(dev.vortex.api.Expression.rowIdx());
-      readerArrowSchema = appendRowPosition(fileArrowSchema);
-    }
-
-    addRowLineageProjections(fileColumns, fieldNames, expressions);
-
-    dev.vortex.api.Expression scanProjection =
-        dev.vortex.api.Expression.pack(
-            fieldNames.build().toArray(String[]::new),
-            expressions.build().toArray(dev.vortex.api.Expression[]::new),
-            false);
-
-    Scan scan = dataSource.scan(scanOptions(scanProjection, scanFilter, rowRange));
-    Preconditions.checkNotNull(scan, "scan");
 
     PartitionBatchIterator batchIterator =
         new PartitionBatchIterator(scan, vortexAllocator, allocator, readable);
@@ -346,7 +354,9 @@ public class VortexIterable<T> extends CloseableGroup implements CloseableIterab
 
     byte[] json;
     try {
-      json = NativeFiles.readMetadata(session, readable).get(VortexSchemas.NAME_MAPPING_KEY);
+      json =
+          NativeFiles.readMetadata(session, readable, fileDecryption)
+              .get(VortexSchemas.NAME_MAPPING_KEY);
     } catch (RuntimeException e) {
       // The read can fail for a transient reason, so the result is not cached.
       LOG.warn("Failed to read Vortex file metadata for {}", inputFile.location(), e);

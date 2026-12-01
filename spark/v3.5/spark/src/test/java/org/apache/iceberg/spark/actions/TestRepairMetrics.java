@@ -29,6 +29,7 @@ import java.util.Map;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.Files;
 import org.apache.iceberg.MetadataColumns;
@@ -43,6 +44,8 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
+import org.apache.iceberg.encryption.EncryptedFiles;
+import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.geospatial.GeospatialBound;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.parquet.Parquet;
@@ -214,6 +217,36 @@ class TestRepairMetrics {
     assertThat(singleMetrics.upperBounds()).isEqualTo(single.upperBounds());
     assertThat(multipleMetrics.lowerBounds()).isNullOrEmpty();
     assertThat(multipleMetrics.upperBounds()).isNullOrEmpty();
+  }
+
+  @Test
+  void vortexPositionDeletePreservesLongSingleFileBounds() throws IOException {
+    String longPath = "file:///warehouse/db/table/data/" + "a".repeat(80) + "/part-00000.vortex";
+    Schema schema = new Schema(MetadataColumns.DELETE_FILE_PATH, MetadataColumns.DELETE_FILE_POS);
+    PositionDeleteWriter<Record> writer =
+        FormatModelRegistry.<Record>positionDeleteWriteBuilder(
+                FileFormat.VORTEX,
+                EncryptedFiles.plainAsEncryptedOutput(
+                    Files.localOutput(temp.resolve("deletes-long.vortex").toFile())))
+            .spec(PartitionSpec.unpartitioned())
+            .metricsConfig(MetricsConfig.forPositionDelete())
+            .build();
+    PositionDelete<Record> delete = PositionDelete.create();
+    try (writer) {
+      writer.write(delete.set(longPath, 0L));
+    }
+
+    DeleteFile single = writer.toDeleteFile();
+    Metrics expected =
+        RepairMetrics.expectedMetrics(
+            Files.localInput(single.location()),
+            single,
+            MetricsConfig.forPositionDelete(),
+            null,
+            schema);
+
+    assertThat(expected.lowerBounds()).isEqualTo(single.lowerBounds());
+    assertThat(expected.upperBounds()).isEqualTo(single.upperBounds());
   }
 
   @ParameterizedTest

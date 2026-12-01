@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.vortex;
 
+import dev.vortex.api.FileEncryption;
 import dev.vortex.api.Session;
 import dev.vortex.api.VortexWriter;
 import dev.vortex.io.NativeWritable;
@@ -44,6 +45,7 @@ import org.apache.iceberg.data.vortex.PositionDeleteVortexWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
+import org.apache.iceberg.encryption.NativeEncryptionOutputFile;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.formats.BaseFormatModel;
 import org.apache.iceberg.formats.ModelWriteBuilder;
@@ -52,6 +54,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DeleteSchemaUtil;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
@@ -141,7 +144,7 @@ public class VortexFormatModel<D, S, R>
   }
 
   private static class WriteBuilderWrapper<D, S> implements ModelWriteBuilder<D, S> {
-    private final EncryptedOutputFile outputFile;
+    private final OutputFile targetOutputFile;
     private final WriterFunction<VortexValueWriter<?>, S, Schema> writerFunction;
     private org.apache.iceberg.Schema schema;
     private S engineSchema;
@@ -150,11 +153,20 @@ public class VortexFormatModel<D, S, R>
     private int workerThreads = TableProperties.VORTEX_WORKER_THREADS_DEFAULT;
     private long splitSize = TableProperties.WRITE_VORTEX_SPLIT_SIZE_DEFAULT;
     private final Map<String, byte[]> fileMetadata = Maps.newLinkedHashMap();
+    private ByteBuffer fileEncryptionKey;
+    private ByteBuffer fileAADPrefix;
 
     private WriteBuilderWrapper(
         EncryptedOutputFile outputFile,
         WriterFunction<VortexValueWriter<?>, S, Schema> writerFunction) {
-      this.outputFile = outputFile;
+      if (outputFile instanceof NativeEncryptionOutputFile nativeFile) {
+        this.targetOutputFile = nativeFile.plainOutputFile();
+        this.fileEncryptionKey = nativeFile.keyMetadata().encryptionKey();
+        this.fileAADPrefix = nativeFile.keyMetadata().aadPrefix();
+      } else {
+        this.targetOutputFile = outputFile.encryptingOutputFile();
+      }
+
       this.writerFunction = writerFunction;
     }
 
@@ -223,12 +235,14 @@ public class VortexFormatModel<D, S, R>
 
     @Override
     public ModelWriteBuilder<D, S> withFileEncryptionKey(ByteBuffer encryptionKey) {
-      throw new UnsupportedOperationException("Vortex does not support file encryption keys");
+      this.fileEncryptionKey = encryptionKey;
+      return this;
     }
 
     @Override
     public ModelWriteBuilder<D, S> withAADPrefix(ByteBuffer aadPrefix) {
-      throw new UnsupportedOperationException("Vortex does not support AAD prefix");
+      this.fileAADPrefix = aadPrefix;
+      return this;
     }
 
     @Override
@@ -277,22 +291,29 @@ public class VortexFormatModel<D, S, R>
           VortexArrowBridge.vortexAllocator();
       Session session = VortexSessions.shared();
 
+      FileEncryption fileEncryption =
+          VortexEncryption.fileEncryption(fileEncryptionKey, fileAADPrefix);
+
       // Stream the file through the table's FileIO instead of Vortex's native storage clients.
       // The appender owns the sink and closes it after the writer is finalized.
-      NativeWritable outputStream = VortexIO.writable(outputFile.encryptingOutputFile());
+      NativeWritable outputStream = VortexIO.writable(targetOutputFile);
       VortexWriter vortexWriter;
       try {
         // Persist the schema's name mapping in the file's metadata. Vortex drops Arrow field
         // metadata, so this is the only channel that carries Iceberg field ids, and readers need
         // them to rebind columns renamed since the file was written.
-        vortexWriter =
+        VortexWriter.Builder writerBuilder =
             VortexWriter.builder(session, outputStream, vortexSchema, vortexAllocator)
                 .metadata(fileMetadata)
                 .putMetadata(
                     VortexSchemas.NAME_MAPPING_KEY,
                     NameMappingParser.toJson(VortexSchemas.writtenMapping(writeSchema))
-                        .getBytes(StandardCharsets.UTF_8))
-                .build();
+                        .getBytes(StandardCharsets.UTF_8));
+        if (fileEncryption != null) {
+          writerBuilder.encryption(fileEncryption);
+        }
+
+        vortexWriter = writerBuilder.build();
       } catch (IOException | RuntimeException e) {
         try {
           outputStream.close();

@@ -60,7 +60,7 @@ final class VortexIO {
    * Opens the output file for writing and returns a {@link NativeWritable} over its stream. The
    * caller owns the result and must close it after the Vortex writer is finalized.
    */
-  static NativeWritable writable(OutputFile outputFile) {
+  static OutputFileWritable writable(OutputFile outputFile) {
     return new OutputFileWritable(outputFile.createOrOverwrite());
   }
 
@@ -73,8 +73,9 @@ final class VortexIO {
     return new InputFileReadable(inputFile);
   }
 
-  private static final class OutputFileWritable implements NativeWritable {
+  static final class OutputFileWritable implements NativeWritable {
     private final PositionOutputStream stream;
+    private long storedLength = -1L;
 
     private OutputFileWritable(PositionOutputStream stream) {
       this.stream = stream;
@@ -93,6 +94,11 @@ final class VortexIO {
     @Override
     public void close() throws IOException {
       stream.close();
+      this.storedLength = stream.storedLength();
+    }
+
+    long storedLength() {
+      return storedLength;
     }
   }
 

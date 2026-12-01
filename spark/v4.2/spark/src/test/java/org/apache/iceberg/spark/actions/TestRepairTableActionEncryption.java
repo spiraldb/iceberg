@@ -23,9 +23,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.Parameter;
+import org.apache.iceberg.Parameters;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.RepairTable;
 import org.apache.iceberg.data.GenericFileWriterFactory;
@@ -38,17 +42,33 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.spark.CatalogTestBase;
 import org.apache.iceberg.spark.SparkCatalogConfig;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestTemplate;
 
 class TestRepairTableActionEncryption extends CatalogTestBase {
 
   private static final int FORMAT_VERSION = 3;
 
-  TestRepairTableActionEncryption() {
-    this.catalogName = SparkCatalogConfig.HIVE.catalogName();
-    this.implementation = SparkCatalogConfig.HIVE.implementation();
-    this.catalogConfig = Maps.newHashMap(SparkCatalogConfig.HIVE.properties());
-    catalogConfig.put(CatalogProperties.ENCRYPTION_KMS_IMPL, UnitestKMS.class.getCanonicalName());
+  @Parameter(index = 3)
+  private FileFormat format;
+
+  @Parameters(name = "catalogName = {0}, implementation = {1}, config = {2}, format = {3}")
+  protected static Object[][] parameters() {
+    Map<String, String> config = Maps.newHashMap(SparkCatalogConfig.HIVE.properties());
+    config.put(CatalogProperties.ENCRYPTION_KMS_IMPL, UnitestKMS.class.getCanonicalName());
+    return new Object[][] {
+      {
+        SparkCatalogConfig.HIVE.catalogName(),
+        SparkCatalogConfig.HIVE.implementation(),
+        config,
+        FileFormat.PARQUET
+      },
+      {
+        SparkCatalogConfig.HIVE.catalogName(),
+        SparkCatalogConfig.HIVE.implementation(),
+        config,
+        FileFormat.VORTEX
+      }
+    };
   }
 
   @AfterEach
@@ -58,17 +78,19 @@ class TestRepairTableActionEncryption extends CatalogTestBase {
 
   // Checks what the repair flow assumes about encryption across components: data files are read
   // with their key metadata, rewritten entries keep it, and new manifests are encrypted.
-  @Test
+  @TestTemplate
   void repairFileMetricsWithEncryption() throws IOException {
     sql(
         "CREATE TABLE %s (id bigint, data string) USING iceberg "
-            + "TBLPROPERTIES ('encryption.key-id'='%s', 'format-version'='%s')",
-        tableName, UnitestKMS.MASTER_KEY_NAME1, FORMAT_VERSION);
+            + "TBLPROPERTIES ('write.format.default'='%s', 'encryption.key-id'='%s', 'format-version'='%s')",
+        tableName, format.name(), UnitestKMS.MASTER_KEY_NAME1, FORMAT_VERSION);
     validationCatalog.initialize(catalogName, catalogConfig);
     Table table = validationCatalog.loadTable(tableIdent);
-    OutputFile output = table.io().newOutputFile(temp.resolve("data.parquet").toString());
+    OutputFile output =
+        table.io().newOutputFile(temp.resolve(format.addExtension("data")).toString());
     DataWriter<Record> writer =
         new GenericFileWriterFactory.Builder(table)
+            .dataFileFormat(format)
             .build()
             .newDataWriter(table.encryption().encrypt(output), table.spec(), null);
     try (writer) {
@@ -84,7 +106,12 @@ class TestRepairTableActionEncryption extends CatalogTestBase {
             .build();
     table.newFastAppend().appendFile(corrupt).commit();
 
-    RepairTable.Result result = SparkActions.get().repairTable(table).repairFileMetrics().execute();
+    RepairTable.Result result =
+        SparkActions.get()
+            .repairTable(table)
+            .repairFileMetrics()
+            .option(RepairTableSparkAction.REPAIR_COLUMN_METRICS, "true")
+            .execute();
 
     assertThat(result.repairedEntryCount()).isEqualTo(1);
     table.refresh();
@@ -92,6 +119,8 @@ class TestRepairTableActionEncryption extends CatalogTestBase {
     assertThat(files).hasSize(1);
     DataFile repaired = files.get(0);
     assertThat(repaired.recordCount()).isEqualTo(original.recordCount());
+    assertThat(repaired.lowerBounds()).isEqualTo(original.lowerBounds());
+    assertThat(repaired.upperBounds()).isEqualTo(original.upperBounds());
     assertThat(repaired.keyMetadata()).isEqualTo(original.keyMetadata());
     assertThat(table.currentSnapshot().dataManifests(table.io()).get(0).keyMetadata()).isNotNull();
   }

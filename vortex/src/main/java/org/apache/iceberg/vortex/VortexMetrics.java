@@ -24,13 +24,17 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.MetricsModes;
 import org.apache.iceberg.MetricsUtil;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
@@ -72,7 +76,6 @@ final class VortexMetrics {
    * the exact value. That is fine for pruning but loses information a caller may need exactly, so a
    * writer that tracked a column itself can supply the precise bounds here.
    */
-  @SuppressWarnings("checkstyle:CyclomaticComplexity")
   static Metrics fromWriteSummary(
       Schema schema,
       MetricsConfig metricsConfig,
@@ -81,6 +84,56 @@ final class VortexMetrics {
     // Vortex reports statistics per stored column, and unknown columns are not stored, so the
     // indexes it returns line up with the written columns rather than with schema.columns().
     List<Types.NestedField> columns = VortexSchemas.writtenFields(schema.columns());
+    return computeMetrics(
+        summary.rowCount(),
+        schema,
+        columns,
+        metricsConfig,
+        summary.columnStatistics(),
+        exactBounds);
+  }
+
+  static Metrics fromFileStatistics(
+      long rowCount,
+      org.apache.arrow.vector.types.pojo.Schema arrowSchema,
+      NameMapping mapping,
+      MetricsConfig metricsConfig,
+      List<VortexColumnStatistics> statistics) {
+    List<Field> fields =
+        mapping != null
+            ? VortexSchemas.withFieldIds(arrowSchema, mapping).getFields()
+            : arrowSchema.getFields();
+    int maxMapped = VortexSchemas.maxFieldId(fields);
+    AtomicInteger nextId =
+        new AtomicInteger(
+            mapping != null && maxMapped < Integer.MAX_VALUE - 10_000 ? maxMapped + 1 : 1);
+
+    List<Types.NestedField> schemaColumns = Lists.newArrayListWithExpectedSize(fields.size());
+    List<Types.NestedField> indexedColumns = Lists.newArrayListWithExpectedSize(fields.size());
+    for (Field field : fields) {
+      Integer id = mapping != null ? VortexSchemas.fieldId(field) : nextId.getAndIncrement();
+      if (id == null) {
+        indexedColumns.add(null);
+      } else {
+        Types.NestedField converted = VortexSchemas.convertField(field, id, nextId);
+        schemaColumns.add(converted);
+        indexedColumns.add(converted);
+      }
+    }
+
+    Schema fileSchema = new Schema(schemaColumns);
+    return computeMetrics(
+        rowCount, fileSchema, indexedColumns, metricsConfig, statistics, ImmutableMap.of());
+  }
+
+  @SuppressWarnings("checkstyle:CyclomaticComplexity")
+  private static Metrics computeMetrics(
+      long rowCount,
+      Schema schema,
+      List<Types.NestedField> columns,
+      MetricsConfig metricsConfig,
+      List<VortexColumnStatistics> statistics,
+      Map<Integer, Pair<Object, Object>> exactBounds) {
     Map<Integer, Long> columnSizes = Maps.newHashMap();
     Map<Integer, Long> valueCounts = Maps.newHashMap();
     Map<Integer, Long> nullValueCounts = Maps.newHashMap();
@@ -89,9 +142,13 @@ final class VortexMetrics {
     Map<Integer, ByteBuffer> upperBounds = Maps.newHashMap();
     Map<Integer, Type> originalTypes = Maps.newHashMap();
 
-    for (VortexColumnStatistics colStats : summary.columnStatistics()) {
+    for (VortexColumnStatistics colStats : statistics) {
       Preconditions.checkElementIndex(colStats.columnIndex(), columns.size(), "column index");
       Types.NestedField field = columns.get(colStats.columnIndex());
+      if (field == null) {
+        continue;
+      }
+
       int id = field.fieldId();
       Type type = field.type();
 
@@ -150,10 +207,10 @@ final class VortexMetrics {
       }
     }
 
-    addVariantValueCounts(summary.rowCount(), schema, metricsConfig, valueCounts);
+    addVariantValueCounts(rowCount, schema, metricsConfig, valueCounts);
 
     return new Metrics(
-        summary.rowCount(),
+        rowCount,
         columnSizes,
         valueCounts,
         nullValueCounts,

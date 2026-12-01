@@ -27,11 +27,13 @@ import java.io.IOException;
 import java.util.List;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.Files;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TestTables;
 import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.encryption.EncryptionManager;
@@ -45,6 +47,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class TestGenericReaderEncryption {
   private static final Schema SCHEMA =
@@ -85,15 +89,21 @@ class TestGenericReaderEncryption {
     TestTables.clearTables();
   }
 
-  @Test
-  void readEncryptedDataFilesWithDV() throws IOException {
+  @ParameterizedTest
+  @EnumSource(
+      value = FileFormat.class,
+      names = {"PARQUET", "VORTEX"})
+  void readEncryptedDataFilesWithDV(FileFormat format) throws IOException {
+    table.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT, format.name()).commit();
+
     Record first = record(1L, "a");
     Record second = record(2L, "b");
     Record third = record(3L, "c");
     DataFile firstFile =
-        FileHelpers.writeDataFile(table, outputFile("first.parquet"), List.of(first, second));
+        FileHelpers.writeDataFile(
+            table, outputFile(format.addExtension("first")), List.of(first, second));
     DataFile secondFile =
-        FileHelpers.writeDataFile(table, outputFile("second.parquet"), List.of(third));
+        FileHelpers.writeDataFile(table, outputFile(format.addExtension("second")), List.of(third));
     table.newAppend().appendFile(firstFile).appendFile(secondFile).commit();
 
     DeleteFile dv =
@@ -101,6 +111,7 @@ class TestGenericReaderEncryption {
             .first();
     table.newRowDelta().addDeletes(dv).commit();
 
+    assertThat(firstFile.format()).isEqualTo(format);
     assertThat(firstFile.keyMetadata()).isNotNull();
     assertThat(secondFile.keyMetadata()).isNotNull();
     assertThat(dv.keyMetadata()).isNotNull();
@@ -108,6 +119,50 @@ class TestGenericReaderEncryption {
     StructLikeSet expected = StructLikeSet.create(SCHEMA.asStruct());
     expected.add(second);
     expected.add(third);
+
+    StructLikeSet actual = StructLikeSet.create(SCHEMA.asStruct());
+    try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
+      rows.forEach(actual::add);
+    }
+
+    assertThat(actual).isEqualTo(expected);
+  }
+
+  @Test
+  void readEncryptedVortexDataWithEqualityDeletesAndDV() throws IOException {
+    table
+        .updateProperties()
+        .set(TableProperties.DEFAULT_FILE_FORMAT, FileFormat.VORTEX.name())
+        .set(TableProperties.DELETE_DEFAULT_FILE_FORMAT, FileFormat.VORTEX.name())
+        .commit();
+
+    Record first = record(1L, "a");
+    Record second = record(2L, "b");
+    Record third = record(3L, "c");
+    Record fourth = record(4L, "d");
+    DataFile dataFile =
+        FileHelpers.writeDataFile(
+            table, outputFile("data.vortex"), List.of(first, second, third, fourth));
+    table.newAppend().appendFile(dataFile).commit();
+
+    DeleteFile dv =
+        FileHelpers.writeDeleteFile(table, null, List.of(Pair.of(dataFile.location(), 0L)), 3)
+            .first();
+    Schema eqDeleteSchema = new Schema(required(1, "id", Types.LongType.get()));
+    GenericRecord eqRecord = GenericRecord.create(eqDeleteSchema);
+    eqRecord.setField("id", 3L);
+    DeleteFile eqDelete =
+        FileHelpers.writeDeleteFile(
+            table, outputFile("eq-deletes.vortex"), List.of(eqRecord), eqDeleteSchema);
+    table.newRowDelta().addDeletes(dv).addDeletes(eqDelete).commit();
+
+    assertThat(dv.keyMetadata()).isNotNull();
+    assertThat(eqDelete.format()).isEqualTo(FileFormat.VORTEX);
+    assertThat(eqDelete.keyMetadata()).isNotNull();
+
+    StructLikeSet expected = StructLikeSet.create(SCHEMA.asStruct());
+    expected.add(second);
+    expected.add(fourth);
 
     StructLikeSet actual = StructLikeSet.create(SCHEMA.asStruct());
     try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {

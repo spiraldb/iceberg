@@ -2,11 +2,6 @@
 # Run ./gradlew checkClassUniqueness --fix to update this file
 
 ## runtimeClasspath
-[com.google.guava:guava, dev.vortex:vortex-jni (classifier=all)]
-  - com.google.thirdparty.publicsuffix.PublicSuffixPatterns
-  - com.google.thirdparty.publicsuffix.PublicSuffixTrie
-  - com.google.thirdparty.publicsuffix.PublicSuffixTrie$ChunksCharSequence
-  - com.google.thirdparty.publicsuffix.PublicSuffixType
 [dev.vortex:vortex-jni (classifier=all), io.netty:netty-buffer]
   - io.netty.buffer.AbstractAllocatorEvent
   - io.netty.buffer.AbstractByteBuf

@@ -181,6 +181,11 @@ class VortexFileAppender<D> implements FileAppender<D> {
   public long length() {
     if (closed) {
       Preconditions.checkState(summary != null, "Vortex writer did not produce a write summary");
+      if (outputStream instanceof VortexIO.OutputFileWritable writable
+          && writable.storedLength() >= 0) {
+        return writable.storedLength();
+      }
+
       return summary.fileSize();
     }
 

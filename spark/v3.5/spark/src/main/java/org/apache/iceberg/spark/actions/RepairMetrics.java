@@ -49,8 +49,12 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
+import org.apache.iceberg.types.Comparators;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
+import org.apache.iceberg.vortex.VortexFiles;
 
 class RepairMetrics {
 
@@ -75,7 +79,10 @@ class RepairMetrics {
   // deletion vectors are blobs in a Puffin file, so their stats cannot be read from the file
   static boolean supportsMetrics(ContentFile<?> file) {
     FileFormat format = file.format();
-    return format == FileFormat.PARQUET || format == FileFormat.ORC || format == FileFormat.AVRO;
+    return format == FileFormat.PARQUET
+        || format == FileFormat.ORC
+        || format == FileFormat.AVRO
+        || format == FileFormat.VORTEX;
   }
 
   /**
@@ -93,6 +100,7 @@ class RepairMetrics {
           case PARQUET -> ParquetUtil.fileMetrics(input, config, mapping);
           case ORC -> OrcMetrics.fromInputFile(input, config, mapping);
           case AVRO -> new Metrics(Avro.rowCount(input));
+          case VORTEX -> VortexFiles.fileMetrics(input, config, mapping);
           default ->
               throw new UnsupportedOperationException(
                   "Cannot read metrics of format: " + file.format());
@@ -101,21 +109,28 @@ class RepairMetrics {
       return recordCountOnly(file, metrics);
     }
 
+    // Preserve NaN counts and floating-point and geospatial bounds because the current footer
+    // metrics readers do not fully recover these statistics. Stored NaN-count IDs also cover
+    // columns that were dropped.
+    Set<Integer> preservedBoundIds = Sets.newHashSet(normalize(file.nanValueCounts()).keySet());
     if (file.content() == FileContent.POSITION_DELETES) {
       // Match PositionDeleteWriter: counts are omitted, and bounds are kept only for a single path.
       int pathId = MetadataColumns.DELETE_FILE_PATH.fieldId();
       ByteBuffer lowerPath = normalize(metrics.lowerBounds()).get(pathId);
       ByteBuffer upperPath = normalize(metrics.upperBounds()).get(pathId);
+      if (file.format() == FileFormat.VORTEX
+          && preservesSingleVortexDeletePath(file, lowerPath, upperPath)) {
+        lowerPath = normalize(file.lowerBounds()).get(pathId);
+        upperPath = lowerPath;
+        preservedBoundIds.add(pathId);
+      }
+
       metrics =
           lowerPath != null && lowerPath.equals(upperPath)
               ? MetricsUtil.copyWithoutFieldCounts(metrics, POSITION_DELETE_FIELD_IDS)
               : MetricsUtil.copyWithoutFieldCountsAndBounds(metrics, POSITION_DELETE_FIELD_IDS);
     }
 
-    // Preserve NaN counts and floating-point and geospatial bounds because the current footer
-    // metrics readers do not fully recover these statistics. Stored NaN-count IDs also cover
-    // columns that were dropped.
-    Set<Integer> preservedBoundIds = Sets.newHashSet(normalize(file.nanValueCounts()).keySet());
     TypeUtil.indexById(schema.asStruct())
         .forEach(
             (id, field) -> {
@@ -219,5 +234,24 @@ class RepairMetrics {
   /** Treats a missing map and an empty map as equivalent, as writers use both. */
   private static <T> Map<Integer, T> normalize(Map<Integer, T> map) {
     return map == null ? ImmutableMap.of() : map;
+  }
+
+  private static boolean preservesSingleVortexDeletePath(
+      ContentFile<?> file, ByteBuffer footerLower, ByteBuffer footerUpper) {
+    int pathId = MetadataColumns.DELETE_FILE_PATH.fieldId();
+    ByteBuffer storedLower = normalize(file.lowerBounds()).get(pathId);
+    ByteBuffer storedUpper = normalize(file.upperBounds()).get(pathId);
+    if (storedLower == null
+        || !storedLower.equals(storedUpper)
+        || footerLower == null
+        || footerUpper == null) {
+      return false;
+    }
+
+    CharSequence stored = Conversions.fromByteBuffer(Types.StringType.get(), storedLower);
+    CharSequence min = Conversions.fromByteBuffer(Types.StringType.get(), footerLower);
+    CharSequence max = Conversions.fromByteBuffer(Types.StringType.get(), footerUpper);
+    return Comparators.charSequences().compare(stored, min) >= 0
+        && Comparators.charSequences().compare(stored, max) <= 0;
   }
 }
