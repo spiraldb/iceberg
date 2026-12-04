@@ -94,9 +94,9 @@ subprojects {
           }
 
           pom {
-            name = 'SpiralDB Iceberg'
-            description = 'SpiralDB fork of Apache Iceberg, a table format for huge analytic datasets'
-            url = 'https://github.com/spiraldb/iceberg'
+            name = 'Vortex Iceberg'
+            description = 'Vortex fork of Apache Iceberg, a table format for huge analytic datasets'
+            url = 'https://github.com/vortex-data/iceberg'
             licenses {
               license {
                 name = 'The Apache Software License, Version 2.0'
@@ -105,19 +105,19 @@ subprojects {
             }
             developers {
               developer {
-                name = 'SpiralDB'
-                organization = 'SpiralDB'
-                organizationUrl = 'https://spiraldb.com'
+                name = 'Vortex'
+                organization = 'Vortex'
+                organizationUrl = 'https://vortex.dev'
               }
             }
             scm {
-              connection = 'scm:git:https://github.com/spiraldb/iceberg.git'
-              developerConnection = 'scm:git:ssh://git@github.com/spiraldb/iceberg.git'
-              url = 'https://github.com/spiraldb/iceberg'
+              connection = 'scm:git:https://github.com/vortex-data/iceberg.git'
+              developerConnection = 'scm:git:ssh://git@github.com/vortex-data/iceberg.git'
+              url = 'https://github.com/vortex-data/iceberg'
             }
             issueManagement {
               system = 'GitHub'
-              url = 'https://github.com/spiraldb/iceberg/issues'
+              url = 'https://github.com/vortex-data/iceberg/issues'
             }
           }
         }

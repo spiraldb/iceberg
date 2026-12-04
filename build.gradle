@@ -119,7 +119,7 @@ def projectVersion = getProjectVersion()
 final REVAPI_PROJECTS = ["iceberg-api", "iceberg-core", "iceberg-parquet", "iceberg-orc", "iceberg-common", "iceberg-data"]
 
 allprojects {
-  group = "com.spiraldb"
+  group = "dev.vortex"
   version = projectVersion
   repositories {
     if (System.getenv("GITHUB_ACTIONS") != null) {
@@ -1320,9 +1320,9 @@ String getProjectVersion() {
   }
 
   try {
-    // we're fetching the version from the latest tag (prefixed with 'spiraldb-iceberg-'),
+    // we're fetching the version from the latest tag (prefixed with 'vortex-iceberg-'),
     // which can look like this: '0.13.0-2-g805400f0.dirty' but we're only interested in the MAJOR.MINOR.PATCH part
-    String version = gitVersion(prefix: 'spiraldb-iceberg-')
+    String version = gitVersion(prefix: 'vortex-iceberg-')
     Pattern pattern = Pattern.compile("^([0-9]+)\\.([0-9]+)\\.([0-9]+)(.*)?\$")
     Matcher matcher = pattern.matcher(version)
     if (matcher.matches()) {

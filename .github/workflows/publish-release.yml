@@ -22,14 +22,14 @@ name: "Publish Release to Maven Central"
 on:
   push:
     tags:
-      - 'spiraldb-iceberg-*'
+      - 'vortex-iceberg-*'
 
 permissions:
   contents: read
 
 jobs:
   publish-release:
-    if: github.repository_owner == 'spiraldb'
+    if: github.repository_owner == 'vortex-data'
     runs-on: ubuntu-24.04
     environment: maven-publish
     steps:
@@ -48,7 +48,7 @@ jobs:
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          echo "${TAG_NAME#spiraldb-iceberg-}" > version.txt
+          echo "${TAG_NAME#vortex-iceberg-}" > version.txt
           ./gradlew printVersion
       - name: Stage binaries
         env:
@@ -66,4 +66,4 @@ jobs:
           TOKEN=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
           curl --fail-with-body -X POST \
             -H "Authorization: Bearer $TOKEN" \
-            "https://ossrh-staging-api.central.sonatype.com/manual/upload/defaultRepository/com.spiraldb?publishing_type=user_managed"
+            "https://ossrh-staging-api.central.sonatype.com/manual/upload/defaultRepository/dev.vortex?publishing_type=user_managed"
