@@ -66,11 +66,11 @@ def majorMinor = { version ->
 def resolveRuntimeDeps = { depsConfiguration ->
   depsConfiguration.resolvedConfiguration
     .resolvedArtifacts
+    .findAll { !(it.id.componentIdentifier instanceof ProjectComponentIdentifier) }
     .collect {
       def id = it.moduleVersion.id
       "${id.group}:${id.name}:${majorMinor(id.version)}"
     }
-    .findAll { !it.startsWith("${project.group}:") }
     .toSorted()
     .toUnique()
 }
